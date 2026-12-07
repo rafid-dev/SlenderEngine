@@ -7678,11 +7678,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const MmqPlan& mp = mmq_plan();
     if ((int64_t) mp.layer.size() < g.n_layers) { why = "the expert plan has fewer layers than the model"; return 0; }
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-    // Classify layers on this stage: fused native (moe_fused_iq v2), MMQ, or FP16.
-    int64_t n_mmq = 0;
-    bool any_fp16 = false, any_fused = false, all_lm_fused = true;
+    // Classify layers on this stage: fused native (moe_fused_iq v2), Volta WMMA, MMQ, or FP16.
+    int64_t n_mmq = 0, n_mmq_non_wmma = 0;
+    bool any_fp16 = false, any_wmma = false, any_fused = false, all_lm_fused = true;
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
-        if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
         if (lay.native) {
             const auto& f = lay.fmt[(size_t) l];
             if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
@@ -7690,23 +7689,36 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         }
         if (mp.layer[(size_t) l]) {
             ++n_mmq;
-            const bool fz_l = lay.native && fused_nat_geom(N, FF) &&
+            const bool is_wmma_only = l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l];
+            const bool fz_l = !is_wmma_only && lay.native && fused_nat_geom(N, FF) &&
                               fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, (int) N, (int) FF);
-            if (fz_l) any_fused = true;
-            else all_lm_fused = false;
+            const bool wmma_l = !fz_l && pf_wmma() && lay.native &&
+                                wmma_layer_fits(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, N, FF, lay.fmt[(size_t) l].tail_off);
+            if (is_wmma_only && !wmma_l) { why = "a layer needs the WMMA tiles"; return 0; }
+            if (wmma_l) {
+                any_wmma = true;
+                all_lm_fused = false;
+            } else if (fz_l) {
+                any_fused = true;
+            } else {
+                ++n_mmq_non_wmma;
+                all_lm_fused = false;
+            }
         } else {
             any_fp16 = true;
             all_lm_fused = false;
         }
     }
+    const bool need_mixed_h = any_fp16 || any_wmma;
     if (m.fused_bufs && !all_lm_fused) { why = "the fused expert layout"; return 0; }
-    if (!all_lm_fused && n_mmq > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq)) { why = "the MMQ buffers are missing"; return 0; }
+    if (n_mmq_non_wmma > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq)) { why = "the MMQ buffers are missing"; return 0; }
+    if (any_wmma && (!m.grp_gu || !m.grp_d || !m.Xs || !m.Hh)) { why = "the WMMA expert path's buffers are missing"; return 0; }
     if (any_fp16) {
         bool dq_ok = true;
         for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
         if (!m.Xs || !m.Hh || !dq_ok) { why = "the FP16 expert path's buffers are missing"; return 0; }
     }
-    if (!m.GU || !m.Dm || (!all_lm_fused && n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
+    if (!m.GU || !m.Dm || (n_mmq_non_wmma > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
     if (all_lm_fused && !m.H) { why = "the fused MoE buffers are missing"; return 0; }
     if (lm_by_default_) {
         const uint64_t nonres_b = lm_non_resident_bytes(m, stage_lb_, stage_le_);
@@ -7762,7 +7774,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
                h_b >= fused::act_bytes(G_c, FF);
     };
     const auto can_omit_mixed = [&](int64_t tsub_c) -> bool {
-        return lm_omit_mixed_env && lm_cpu_rows_off && all_lm_fused && any_fused && !any_fp16 &&
+        return lm_omit_mixed_env && lm_cpu_rows_off && all_lm_fused && any_fused && !need_mixed_h &&
                fused_bufs_ok_for(tsub_c) && fused_bufs_ok_for(m.T);
     };
 
@@ -7783,7 +7795,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const auto try_place_vram = [&](int64_t s, int64_t tsub, uint64_t reg_tail, uint64_t sub_reg, LmPlace& out) -> bool {
         const int64_t G_sub = tsub * K;
         const size_t tab_b = (size_t) lm_table_ints(s * K, G_sub) * 4u;
-        const size_t xa_b = any_fp16 ? (size_t) s * (size_t) N * 2u
+        const size_t xa_b = need_mixed_h ? (size_t) s * (size_t) N * 2u
                           : any_fused ? fused::act_bytes(s, N) : (size_t) 0;
         const size_t idsw_b = align256((size_t) s * (size_t) K * 4u) + align256((size_t) s * (size_t) K * 4u);
         const bool drop_mixed = can_omit_mixed(tsub);
@@ -7917,7 +7929,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             S = (std::min)(S, cap);
         }
         const int64_t G = m.T * K;
-        const size_t xa_per = any_fp16 ? (size_t) N * 2u : any_fused ? fused::act_bytes(1, N) : (size_t) 0;
+        const size_t xa_per = need_mixed_h ? (size_t) N * 2u : any_fused ? fused::act_bytes(1, N) : (size_t) 0;
         const bool drop_mixed_host = can_omit_mixed(m.T);
         const auto host_dev_bytes = [&](int64_t s) {
             const uint64_t per = (uint64_t) ((drop_mixed_host ? N : 2 * N) + HC + 2 * K) * 4ull + (uint64_t) xa_per;
@@ -8008,7 +8020,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.R = (float*) ptr_of(0);
         lb.mixed = (float*) ptr_of(1);
         lb.acc = (float*) ptr_of(2);
-        if (any_fp16) {
+        if (need_mixed_h) {
             lb.mixed_h = (uint16_t*) ptr_of(3);
             lb.xa = nullptr;
             lb.xa_bytes = 0;
@@ -8029,7 +8041,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.w = (float*) (idsw_p + align256((size_t) s_use * (size_t) K * 4u));
         lb.R2 = nullptr;
     } else {
-        const size_t xa_b = any_fp16 ? (size_t) s_use * (size_t) N * 2u
+        const size_t xa_b = need_mixed_h ? (size_t) s_use * (size_t) N * 2u
                           : any_fused ? fused::act_bytes(s_use, N) : (size_t) 0;
         const size_t tab = (size_t) lm_table_ints(s_use * K, G);
         const bool drop_mixed_host = can_omit_mixed(m.T);
@@ -8050,7 +8062,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         auto carve_b = [&](size_t b) { uint8_t* p = q; q += align256(b); return p; };
         lb.mixed = drop_mixed_host ? nullptr : (float*) carve_b((size_t) s_use * N * 4);
         lb.acc = (float*) carve_b((size_t) s_use * N * 4);
-        if (any_fp16) {
+        if (need_mixed_h) {
             lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
             lb.xa = nullptr;
             lb.xa_bytes = 0;
@@ -8523,6 +8535,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const int64_t G = tsub * K;   // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most
     auto lm_layer_fused = [&](int64_t l, int64_t Sn) -> bool {
         if (!mmq_plan().layer[(size_t) l] || !lay.native) return false;
+        if (l < (int64_t) mmq_plan().wmma_only.size() && mmq_plan().wmma_only[(size_t) l]) return false;
         const int mmq_gt = lay.fmt[(size_t) l].gu_type;
         const int mmq_dt = lay.fmt[(size_t) l].d_type;
         return fused_nat_geom(N, FF) &&
@@ -8747,6 +8760,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fp16_l = !mmq_plan().layer[(size_t) l];
         const bool lm_fused = lm_layer_fused(l, Sn);
+        const bool wmma_l = !fp16_l && !lm_fused && pf_wmma() && lay.native &&
+                            wmma_layer_fits(mmq_gt, mmq_dt, N, FF, lay.fmt[(size_t) l].tail_off);
         int64_t gp_max_ents = MMQ_GROUP;
         int gp_max_stream = MMQ_GROUP;
         if (lm_fused) {
@@ -8958,7 +8973,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 pt.mark(kPfGather, cs);
                 fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
             }
-        } else if (!lm_fused && !fp16_l && n_gpu_ents > 0 && lb.mixed == nullptr) {
+        } else if (wmma_l && n_gpu_ents > 0 && lb.mixed_h == nullptr) {
+            err = "prefill (layer-major): missing FP16 mixed activations for WMMA layer " + std::to_string(l);
+            return false;
+        } else if (!lm_fused && !fp16_l && !wmma_l && n_gpu_ents > 0 && lb.mixed == nullptr) {
             err = "prefill (layer-major): missing mixed activations for MMQ layer " + std::to_string(l);
             return false;
         }
@@ -9084,28 +9102,43 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (j + 1 < gp.j1) continue;
             // ---- the group's products over all of its rows of the super-chunk, then the rows added per token
             const int ngx = (int) (gp.j1 - gp.j0);
-            pt.mark(kPfGemmGU, cs);
-            cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, cs);
-            cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, cs);
-            mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
-            mmq::Product gu;
-            gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
-            gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
-            gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.dst = m.GU; gu.ld_dst = FF2;
-            m.mmq_ctx->run(gu, cs);
-            if (mmq_swiglu_quant_enabled() && (FF % 4) == 0 && mmq::swiglu_quant_ok(mmq_dt)) {
+            if (wmma_l) {
+                pt.mark(kPfGather, cs);
+                gather_rows16(lb.mixed_h, d_row_tok + gp.r0, m.Xs, gp.nr, N, cs);
+                pt.mark(kPfGemmGU, cs);
+                const bool ok1 = strata::kernels::gemm_iq_f16_grouped(
+                    mmq_gt, m.grp_gu, mmq_gub, (int) FF2, (int) N, m.Xs, (int) N,
+                    d_bounds + gp.b_at, ngx, (int) gp.maxr, m.GU, (int) FF2, cs);
+                swiglu_split_f16(m.GU, m.Hh, gp.nr, (int) FF, !lay.native, cs);
                 pt.mark(kPfGemmD, cs);
-                mmq::swiglu_quant(m.GU, m.Hq, mmq_dt, gp.nr, FF, !lay.native, cs);
+                const bool ok2 = strata::kernels::gemm_iq_f16_grouped(
+                    mmq_dt, m.grp_d, mmq_db, (int) N, (int) FF, m.Hh, (int) FF,
+                    d_bounds + gp.b_at, ngx, (int) gp.maxr, m.Dm, (int) N, cs);
+                if (!ok1 || !ok2) { err = "prefill (layer-major): the WMMA expert tiles could not launch"; return false; }
             } else {
-                mmq::swiglu(m.GU, m.H, gp.nr, FF, !lay.native, cs);
-                pt.mark(kPfGemmD, cs);
-                mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, FF, FF, gp.nr, cs);
+                pt.mark(kPfGemmGU, cs);
+                cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, cs);
+                cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, cs);
+                mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
+                mmq::Product gu;
+                gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+                gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
+                gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.dst = m.GU; gu.ld_dst = FF2;
+                m.mmq_ctx->run(gu, cs);
+                if (mmq_swiglu_quant_enabled() && (FF % 4) == 0 && mmq::swiglu_quant_ok(mmq_dt)) {
+                    pt.mark(kPfGemmD, cs);
+                    mmq::swiglu_quant(m.GU, m.Hq, mmq_dt, gp.nr, FF, !lay.native, cs);
+                } else {
+                    mmq::swiglu(m.GU, m.H, gp.nr, FF, !lay.native, cs);
+                    pt.mark(kPfGemmD, cs);
+                    mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, FF, FF, gp.nr, cs);
+                }
+                mmq::Product dn;
+                dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
+                dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;
+                dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.dst = m.Dm; dn.ld_dst = N;
+                m.mmq_ctx->run(dn, cs);
             }
-            mmq::Product dn;
-            dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
-            dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;
-            dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.dst = m.Dm; dn.ld_dst = N;
-            m.mmq_ctx->run(dn, cs);
             pt.mark(kPfCombine, cs);
             moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
                                              d_u_w + gp.r0, gp.nu, lb.acc, cs);
