@@ -238,4 +238,131 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     check("kv_gather_q4 launch");
 }
 
+namespace {
+
+__global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                       int step_stride, int planes,
+                                       const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                       int kv_heads, int head_dim, int page_size, KvHostPools host) {
+    const int step_idx = (int) (blockIdx.z / (unsigned) planes);
+    const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
+    const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * kv_heads * head_dim;
+    const float* src128 = (is_v ? vcur : kcur) + step_off + h * head_dim + b * QK_NVFP4;
+    uint16_t packed; uint8_t dc; float gs;
+    nvfp4_quant_128(src128, t, packed, dc, gs);
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0)
+        nvfp4_store_128(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, packed, dc, gs);
+    if (host.k_q4 != nullptr)
+        nvfp4_store_128(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size),
+                        b, t, packed, dc, gs);
+}
+
+__global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                             const int32_t* __restrict__ table, int64_t pos0,
+                                             const float* __restrict__ K, const float* __restrict__ V,
+                                             int kv_heads, int head_dim, int page_size, int is_v_grid,
+                                             KvHostPools host, KvHostPools stage) {
+    const long long t = blockIdx.x;
+    const long long pos = pos0 + t;
+    const int h = blockIdx.y, b = blockIdx.z, lane = threadIdx.x;
+    const bool is_v = is_v_grid != 0;
+    const float* src128 = (is_v ? V : K) + t * (kv_heads * head_dim) + h * head_dim + b * QK_NVFP4;
+    uint16_t packed; uint8_t dc; float gs;
+    nvfp4_quant_128(src128, lane, packed, dc, gs);
+    const long long page = (long long) table[pos / page_size];
+    const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+    if (page >= 0)
+        nvfp4_store_128(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, lane, packed, dc, gs);
+    if (host.k_q4 != nullptr) nvfp4_store_128(is_v ? host.v_q4 : host.k_q4, row_id, b, lane, packed, dc, gs);
+    if (stage.k_q4 != nullptr) nvfp4_store_128(is_v ? stage.v_q4 : stage.k_q4, row_id, b, lane, packed, dc, gs);
+}
+
+__global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                       const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                                       uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const int blocks_per_head = head_dim / QK_NVFP4;                         // 2
+    const int bytes_per_head = blocks_per_head * (int) sizeof(block_nvfp4_128);  // 160
+    const long long total_blocks = n_ids * kv_heads * blocks_per_head;
+    const long long blk_idx = (long long) blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk_idx >= total_blocks) return;
+
+    const int lane = threadIdx.x;   // 0..31 -> 4 elements per lane
+    const long long id = blk_idx / (kv_heads * blocks_per_head);
+    const int rem = (int) (blk_idx % (kv_heads * blocks_per_head));
+    const int h = rem / blocks_per_head;
+    const int b = rem % blocks_per_head;
+    const int sub = lane >> 2;
+
+    const int cell = ids[id];
+    const long long page = (long long) table[cell / page_size];
+    const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+
+    const block_nvfp4_128* kb = reinterpret_cast<const block_nvfp4_128*>(k_q4 + row * bytes_per_head) + b;
+    const block_nvfp4_128* vb = reinterpret_cast<const block_nvfp4_128*>(v_q4 + row * bytes_per_head) + b;
+    const float keff = nvfp4_ue4m3_to_f32(kb->sc[sub]) * kb->gs;
+    const float veff = nvfp4_ue4m3_to_f32(vb->sc[sub]) * vb->gs;
+    const uint16_t kq = *reinterpret_cast<const uint16_t*>(kb->qs + lane * 2);
+    const uint16_t vq = *reinterpret_cast<const uint16_t*>(vb->qs + lane * 2);
+    const long long dst_off = ((id * kv_heads + h) * head_dim) + (b * QK_NVFP4 + lane * 4);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        k_scratch[dst_off + k] = f16_from_f32(nvfp4_e2m1_to_f32((kq >> (4 * k)) & 0xFu) * keff);
+        v_scratch[dst_off + k] = f16_from_f32(nvfp4_e2m1_to_f32((vq >> (4 * k)) & 0xFu) * veff);
+    }
+}
+
+}  // namespace
+
+void kv_append_nvfp4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
+                           int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
+                           void* stream, const KvHostPools* host) {
+    if (n_steps <= 0) return;
+    need_256(s, "kv_append_nvfp4");
+    const int planes = (v_q4 == nullptr || (v_q4 == k_q4 && vcur == kcur)) ? 1 : 2;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK_NVFP4), (unsigned) (n_steps * planes));
+    kv_append_nvfp4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{});
+    check("kv_append_nvfp4 launch");
+}
+
+void kv_append_nvfp4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
+                          const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                          const KvHostPools* host) {
+    kv_append_nvfp4_steps(k_q4, v_q4, page_table, step, 0, 1, kcur, vcur, s, stream, host);
+}
+
+void kv_append_nvfp4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,
+                     const float* V, const QsaShapes& s, void* stream, const KvHostPools* host, const KvHostPools* stage) {
+    if (T <= 0) return;
+    need_256(s, "kv_append_nvfp4");
+    const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK_NVFP4));
+    cudaStream_t cs = (cudaStream_t) stream;
+    const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+    for (int is_v = 0; is_v < 2; ++is_v)
+        kv_append_nvfp4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
+                                                          (int) s.head_dim, (int) s.page_size, is_v, h, st);
+    check("kv_append_nvfp4 batch launch");
+}
+
+void kv_gather_nvfp4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
+                          const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
+                          uint16_t* v_scratch, void* stream) {
+    if (max_ids <= 0) return;
+    const int blocks_per_head = (int) (s.head_dim / QK_NVFP4);
+    const int64_t total_blocks = max_ids * s.n_head_kv * blocks_per_head;
+    const int rows_per_block = 4;
+    const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
+    kv_gather_nvfp4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
+        v_scratch);
+    check("kv_gather_nvfp4 launch");
+}
+
 }  // namespace strata::kernels

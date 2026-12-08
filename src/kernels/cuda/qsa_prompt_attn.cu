@@ -106,10 +106,11 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 template <int KV_MODE, bool PF = false>
 struct Smem {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
-    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
+    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
-    static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
+    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5) ? HD + 16 : HD + 8;
+    static constexpr int NG = KV_MODE == 5 ? (HD / 16) : (KV_MODE == 4 ? HD / QK4_0 : 4);
+    static constexpr int VNG = NG;
     __half qh[16][QS];
     __half ql[16][QS];
     // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
@@ -118,7 +119,7 @@ struct Smem {
     struct SharedRows { union { KElem k[CH][KROW]; VElem v[CH][VROW]; }; };
     typename std::conditional<KV_MODE == 1 && PF, SharedRows, Rows>::type kv;
     float ks[CH][NG];
-    float vs[CH][NG];
+    float vs[CH][VNG];
     float s[16][CH + 1];
     float qmax[THREADS / 32];
     float alpha[16];
@@ -231,7 +232,38 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (KV_MODE == 5) {
+            // Native NVFP4 K and V (--kv nvfp4): each 128-dim block holds eight 16-value sub-blocks of E2M1 codes
+            // plus UE4M3 micro-scales and an FP32 global scale. Both K and V enter as 16 exact int8 groups (2*E2M1)
+            // with per-16-dim scale = ue4m3 * gs * 0.5f so every 16-dim group gets full FP16+residual P.V dynamic range.
+            constexpr int SUBS = HD / 16;
+            constexpr int BYTES = (HD / QK_NVFP4) * (int) sizeof(block_nvfp4_128);
+            for (int i = t; i < 2 * CH * SUBS; i += THREADS) {
+                const int kv = i / (CH * SUBS), rem = i % (CH * SUBS), c = rem / SUBS, s_all = rem % SUBS;
+                const long long r = S.row[c];
+                uint4 packed = make_uint4(0, 0, 0, 0);
+                float d = 0.0f;
+                if (r >= 0) {
+                    const int blk_idx = s_all >> 3, sub = s_all & 7;
+                    const block_nvfp4_128* blk =
+                        reinterpret_cast<const block_nvfp4_128*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + blk_idx;
+                    d = nvfp4_ue4m3_to_f32(__ldg(&blk->sc[sub])) * __ldg(&blk->gs) * 0.5f;
+                    const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(blk->qs + sub * 8));
+                    const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(blk->qs + sub * 8 + 4));
+                    auto pack4 = [](uint32_t w, int shift) -> uint32_t {
+                        const uint32_t b0 = (uint8_t) nvfp4_e2m1_to_i8x2((w >> (shift + 0)) & 0xFu);
+                        const uint32_t b1 = (uint8_t) nvfp4_e2m1_to_i8x2((w >> (shift + 4)) & 0xFu);
+                        const uint32_t b2 = (uint8_t) nvfp4_e2m1_to_i8x2((w >> (shift + 8)) & 0xFu);
+                        const uint32_t b3 = (uint8_t) nvfp4_e2m1_to_i8x2((w >> (shift + 12)) & 0xFu);
+                        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    };
+                    packed = make_uint4(pack4(w0, 0), pack4(w0, 16), pack4(w1, 0), pack4(w1, 16));
+                }
+                int8_t* dst = kv == 0 ? &S.kv.k[c][s_all * 16] : &S.kv.v[c][s_all * 16];
+                *reinterpret_cast<uint4*>(dst) = packed;
+                (kv == 0 ? S.ks : S.vs)[c][s_all] = d;
+            }
+        } else if constexpr (KV_MODE == 4) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
             // one), its fp16 scale goes to ks/vs
@@ -420,7 +452,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         // ggml's d = max / -8), times 2^14 (|p'| <= 2^14: inside FP16's range, its lo half out of the subnormals); the
         // chunk's sum is then added to the running one in FP32 with the factor taken back out
         {
-            constexpr int GPW = NG / 4, JPG = 8 / GPW;   // scale groups per warp, n-tiles per group
+            constexpr int GPW = Smem<KV_MODE>::VNG / 4, JPG = 8 / GPW;   // scale groups per warp, n-tiles per group
             float vdown_g[GPW];
             float tmp[8][4];
 #pragma unroll
@@ -462,7 +494,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 1 || KV_MODE == 4) {
+                    if constexpr (KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5) {
                         const uint32_t x0 = (uint8_t) S.kv.v[cA][d] | ((uint32_t) (uint8_t) S.kv.v[cA + 1][d] << 8);
                         const uint32_t x1 = (uint8_t) S.kv.v[cB][d] | ((uint32_t) (uint8_t) S.kv.v[cB + 1][d] << 8);
                         b[0] = i8x2_to_h2(x0);
@@ -1574,6 +1606,428 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     return true;
 }
+
+#if !defined(__HIPCC__)
+// ---- Native NVFP4 INT8 Tensor Core prompt attention (sm_80+, --kv nvfp4):
+// Adapts v3's 3-block/SM cp.async pipeline to native block_nvfp4_128 (E2M1 nibbles + UE4M3/16 + FP32 gs).
+// Each warp owns 64 dims (half of one 128-dim NVFP4 block = 4 sub-blocks of 16 dims, 32 raw nibble bytes/cell):
+// - cp.async loads only 32 B/cell (half of int8's 64 B), fitting 18.4 KiB SMEM (3 blocks/SM inside 64 KiB carveout).
+// - Q.K runs exact 16-dim sub-blocks on mma.m16n8k16.s8 with 16-bit per-subblock split2 (2 MMAs/sub-block).
+// - P.V runs 32-cell chunks on mma.m16n8k32.s8 with 24-bit split3 per 16-dim sub-block (4 sub-blocks x 2 n-tiles),
+//   unpacking nibbles directly into B fragments with zero transpose and exact per-16-dim scales.
+__device__ __forceinline__ void imma16816(int* c, const uint32_t* a, uint32_t b0) {
+#if !STRATA_PA_SM80
+    __trap();
+#else
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+#endif
+}
+
+__device__ __forceinline__ void split2(float x, int& h, int& l) {
+    const int X = __float2int_rn(x * 256.0f);
+    h = (X + 128) >> 8;
+    l = X - (h << 8);
+}
+
+__device__ __forceinline__ float join2(int h, int l) {
+    return (float) h + (float) l * (1.0f / 256.0f);
+}
+
+// Decode 4 packed NVFP4 E2M1 nibbles (low 16 bits of r2) into 4 signed int8 (2 * E2M1 in [-12..+12]) in 6 instructions via PRMT.
+__device__ __forceinline__ uint32_t nvfp4_unpack4_i8x2(uint32_t r2) {
+    const uint32_t sel = r2 & 0x7777u;
+    const uint32_t pos4 = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t neg4 = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    const uint32_t mask = __byte_perm(0x0000FF00u, 0u, (r2 >> 3) & 0x1111u);
+    return (neg4 & mask) | (pos4 & ~mask);
+}
+
+// 16-byte aligned row offset with +16B pad every 4 cells: 0-way SMEM bank conflicts for both Q.K (gid=0..7) and P.V (tig=0..3).
+__device__ __forceinline__ int nvfp4_raw_off(int cell) { return (cell << 5) + ((cell >> 2) << 4); }
+
+template <int G>
+struct SmemNvfp4 {
+    static constexpr int RAW_BYTES = CH2 * 32 + (CH2 / 4) * 16;   // 1152 bytes per (warp, kv)
+    alignas(16) uint8_t raw[4][2][RAW_BYTES]; // warp, K/V, padded 32B/cell raw nibble bytes (16B-aligned)
+    float sc[4][2][CH2][4];                   // warp, K/V, cell, 4 sub-block scales (ue4m3 * gs * 0.5f)
+    float part[4][G][CH2 + 1];                // q.k per warp; part[0] holds softmax probabilities p
+    float alpha[16];
+    float lsum[16];
+    float mrow[16];
+};
+static_assert(sizeof(SmemNvfp4<8>) <= 18432 && sizeof(SmemNvfp4<12>) <= 20480,
+              "SmemNvfp4 fits <= 20 KiB per block (3 blocks/SM inside 64 KiB SMEM on sm_86/sm_89/sm_120)");
+
+template <int G, bool GATE = false>
+__global__ void __launch_bounds__(THREADS, 3) prompt_attn_nvfp4_imma_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+    int n_kv_heads, int page_size, float scale_log2, float* __restrict__ attn, int cap,
+    const float* __restrict__ qf = nullptr, uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0,
+    bool dense_fast = true) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    SmemNvfp4<G>& S = *reinterpret_cast<SmemNvfp4<G>*>(smem_raw);
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    const int n_head = n_kv_heads * G;
+    const float* q_ptr = q + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    ids += (size_t) qi * cap;
+    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int dim0 = warp * 64;
+    const int blk_idx = warp >> 1;
+    const int sub0 = (warp & 1) * 4;
+    constexpr int BYTES = (HD / QK_NVFP4) * (int) sizeof(block_nvfp4_128);
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
+
+    // Q quantized per (head, 16-dim sub-block) into 2 signed int8 parts (16-bit exact: 32x finer than FP16).
+    uint32_t qa[2][4][2];   // [part h/l][sub 0..3][rh 0..1]
+    float qinv[2][4];
+    {
+        constexpr int RH_MAX = G > 8 ? 2 : 1;
+#pragma unroll
+        for (int rh = 0; rh < RH_MAX; ++rh) {
+            const int row = gid + rh * 8;
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (row < G)
+                    v = *reinterpret_cast<const float4*>(q_ptr + (size_t) row * HD + dim0 + sub * 16 + tig * 4);
+                float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                const float up = mx > 0.0f ? 127.0f / mx : 0.0f;
+                qinv[rh][sub] = mx * (1.0f / 127.0f);
+                int h0, l0, h1, l1, h2, l2, h3, l3;
+                split2(v.x * up, h0, l0);
+                split2(v.y * up, h1, l1);
+                split2(v.z * up, h2, l2);
+                split2(v.w * up, h3, l3);
+                qa[0][sub][rh] = pack4(h0, h1, h2, h3);
+                qa[1][sub][rh] = pack4(l0, l1, l2, l3);
+            }
+        }
+        if constexpr (G <= 8) {
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                qinv[1][sub] = 0.0f;
+                qa[0][sub][1] = 0u;
+                qa[1][sub][1] = 0u;
+            }
+        }
+    }
+
+    const int n_chunks = (n + CH2 - 1) / CH2;
+    const bool dense = dense_fast && (n > 0) && (__ldg(ids) == 0 && __ldg(ids + n - 1) == n - 1);
+    auto cell_of = [&](int c) -> int { return c < n ? (dense ? c : __ldg(ids + c)) : -1; };
+    auto row_of = [&](int cell) -> int32_t {
+        if (cell < 0) return -1;
+        const int32_t page = __ldg(p.page_table + cell / page_size);
+        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+    };
+    auto issue = [&](int32_t r, int kv) {
+        const uint8_t* pool = kv == 0 ? p.k_q4 : p.v_q4;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = lane + 32 * j, cell = idx >> 1, pc = idx & 1;
+            const int32_t rr = __shfl_sync(0xffffffffu, r, cell);
+            const bool ok = rr >= 0;
+            const size_t off = ok ? (size_t) rr * BYTES + (size_t) blk_idx * sizeof(block_nvfp4_128) +
+                                        (size_t) (warp & 1) * 32u + (size_t) pc * 16u
+                                  : 0;
+            cp_async16(&S.raw[warp][kv][nvfp4_raw_off(cell) + pc * 16], pool + off, ok);
+        }
+        if (r >= 0) {
+            const block_nvfp4_128* blk =
+                reinterpret_cast<const block_nvfp4_128*>(pool + (size_t) r * BYTES) + blk_idx;
+            const float gsh = __ldg(&blk->gs) * 0.5f;
+            const uint32_t sc4 = __ldg(reinterpret_cast<const uint32_t*>(blk->sc + sub0));
+            S.sc[warp][kv][lane][0] = nvfp4_ue4m3_to_f32((uint8_t) (sc4 & 0xFFu)) * gsh;
+            S.sc[warp][kv][lane][1] = nvfp4_ue4m3_to_f32((uint8_t) ((sc4 >> 8) & 0xFFu)) * gsh;
+            S.sc[warp][kv][lane][2] = nvfp4_ue4m3_to_f32((uint8_t) ((sc4 >> 16) & 0xFFu)) * gsh;
+            S.sc[warp][kv][lane][3] = nvfp4_ue4m3_to_f32((uint8_t) ((sc4 >> 24) & 0xFFu)) * gsh;
+        } else {
+            S.sc[warp][kv][lane][0] = 0.0f;
+            S.sc[warp][kv][lane][1] = 0.0f;
+            S.sc[warp][kv][lane][2] = 0.0f;
+            S.sc[warp][kv][lane][3] = 0.0f;
+        }
+    };
+
+    int32_t r_nxt = row_of(cell_of(lane));     // chunk 0
+    issue(r_nxt, 0);
+    cp_async_commit();
+    issue(r_nxt, 1);
+    cp_async_commit();
+    r_nxt = row_of(cell_of(CH2 + lane));       // chunk 1
+    int cell_nn = cell_of(2 * CH2 + lane);     // chunk 2
+    __syncthreads();
+
+    float acc[8][G > 8 ? 4 : 2];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        acc[j][0] = acc[j][1] = 0.0f;
+        if constexpr (G > 8) acc[j][2] = acc[j][3] = 0.0f;
+    }
+
+#pragma unroll 1
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0 = ci * CH2;
+        const bool more = ci + 1 < n_chunks;
+        cp_async_wait1();   // K(ci) is in (pending: V(ci))
+        __syncwarp();
+        // Q.K over this warp's 64 dims (4 sub-blocks of 16 dims): m16n8k16 per sub-block + PRMT 4-at-once unpack
+#pragma unroll 1
+        for (int nt = 0; nt < CH2 / 8; ++nt) {
+            const int cell = nt * 8 + gid;
+            const int roff = nvfp4_raw_off(cell);
+            const int c = nt * 8 + 2 * tig;
+            float sc0 = 0.0f, sc1 = 0.0f, sc2 = 0.0f, sc3 = 0.0f;
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const uint32_t r2 =
+                    *reinterpret_cast<const uint16_t*>(&S.raw[warp][0][roff + sub * 8 + tig * 2]);
+                const uint32_t bk = nvfp4_unpack4_i8x2(r2);
+                int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
+                imma16816(ch, qa[0][sub], bk);
+                imma16816(cl, qa[1][sub], bk);
+                const float s0 = S.sc[warp][0][c][sub];
+                const float s1 = S.sc[warp][0][c + 1][sub];
+                sc0 = fmaf(join2(ch[0], cl[0]) * qinv[0][sub], s0, sc0);
+                sc1 = fmaf(join2(ch[1], cl[1]) * qinv[0][sub], s1, sc1);
+                if constexpr (G > 8) {
+                    sc2 = fmaf(join2(ch[2], cl[2]) * qinv[1][sub], s0, sc2);
+                    sc3 = fmaf(join2(ch[3], cl[3]) * qinv[1][sub], s1, sc3);
+                }
+            }
+            S.part[warp][gid][c] = sc0;
+            S.part[warp][gid][c + 1] = sc1;
+            if constexpr (G > 8) {
+                if (gid + 8 < G) {
+                    S.part[warp][gid + 8][c] = sc2;
+                    S.part[warp][gid + 8][c + 1] = sc3;
+                }
+            }
+        }
+        __syncwarp();   // every lane has read K(ci) and its scales
+        if (more) issue(r_nxt, 0);
+        cp_async_commit();
+        __syncthreads();
+        // Online softmax over the four warp groups' sum (identical to v3)
+        if (t < G * 8) {
+            const int r = t >> 3, sub = t & 7;
+            float x[4], mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = sub * 4 + j;
+                x[j] = c0 + c < n
+                           ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * scale_log2
+                           : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = S.mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                S.part[0][r][sub * 4 + j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            __syncwarp();
+            if (sub == 0) {
+                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                S.alpha[r] = a;
+                S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                S.mrow[r] = m_new;
+            }
+        }
+        __syncthreads();
+        cp_async_wait1();   // V(ci) is in (pending: K(ci + 1))
+        __syncwarp();
+        // P.V over this warp's 4 sub-blocks of 16 dims (2 n-tiles of 8 dims per sub-block):
+        // 24-bit split3 preserves tiny softmax tail weights (0.06 max KL, 100% Top-1) + PRMT 4-at-once unpack + bank-free SMEM.
+        {
+            const float a0 = S.alpha[gid], a1 = (G > 8) ? S.alpha[gid + 8] : 0.0f;
+            const int nib_shift = (gid & 1) << 2;
+            const int byte_lo = gid >> 1;
+            const int byte_hi = 4 + (gid >> 1);
+            const int roff_k0 = nvfp4_raw_off(tig * 4);
+            const int roff_k1 = nvfp4_raw_off(16 + tig * 4);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                uint32_t pa[3][4];
+                float pinv[2] = {0.0f, 0.0f};
+                constexpr int RH_MAX = G > 8 ? 2 : 1;
+#pragma unroll
+                for (int rh = 0; rh < RH_MAX; ++rh) {
+                    float a[2][4], mx = 0.0f;
+                    const int row = gid + rh * 8;
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int cb = kh * 16 + tig * 4;
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            a[kh][e] = row < G ? S.part[0][row][cb + e] * S.sc[warp][1][cb + e][sub] : 0.0f;
+                            mx = fmaxf(mx, a[kh][e]);
+                        }
+                    }
+#pragma unroll
+                    for (int o = 1; o < 4; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                    const float up = mx > 0.0f ? 127.0f / mx : 0.0f;
+                    pinv[rh] = mx * (1.0f / 127.0f);
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int r = (kh << 1) | rh;
+                        int hh[4], ll[4], mm[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(a[kh][e] * up, hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
+                }
+                if constexpr (G <= 8) {
+                    pa[0][1] = pa[0][3] = 0u;
+                    pa[1][1] = pa[1][3] = 0u;
+                    pa[2][1] = pa[2][3] = 0u;
+                }
+                // Gather 4 nibbles across 4 consecutive cells into r2 and decode 4-at-once via PRMT (0-way bank conflicts!)
+                uint32_t b0[2], b1[2];
+                const int off0 = sub * 8 + byte_lo;
+                const int off1 = sub * 8 + byte_hi;
+                const int roffs[2] = {roff_k0, roff_k1};
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    const uint8_t* base = &S.raw[warp][1][roffs[kh]];
+                    const uint32_t n0 =
+                        ((uint32_t) ((base[0 + off0] >> nib_shift) & 0xFu)) |
+                        ((uint32_t) ((base[32 + off0] >> nib_shift) & 0xFu) << 4) |
+                        ((uint32_t) ((base[64 + off0] >> nib_shift) & 0xFu) << 8) |
+                        ((uint32_t) ((base[96 + off0] >> nib_shift) & 0xFu) << 12);
+                    const uint32_t n1 =
+                        ((uint32_t) ((base[0 + off1] >> nib_shift) & 0xFu)) |
+                        ((uint32_t) ((base[32 + off1] >> nib_shift) & 0xFu) << 4) |
+                        ((uint32_t) ((base[64 + off1] >> nib_shift) & 0xFu) << 8) |
+                        ((uint32_t) ((base[96 + off1] >> nib_shift) & 0xFu) << 12);
+                    b0[kh] = nvfp4_unpack4_i8x2(n0);
+                    b1[kh] = nvfp4_unpack4_i8x2(n1);
+                }
+                if (sub == 3) {
+                    __syncwarp();   // every lane has read V(ci) and its scales
+                    if (more) issue(r_nxt, 1);
+                    cp_async_commit();
+                }
+                const int j0 = sub * 2;
+                {
+                    int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                    imma16832(ch, pa[0], b0);
+                    imma16832(cl, pa[1], b0);
+                    imma16832_us(cm, pa[2], b0);
+                    acc[j0][0] = fmaf(acc[j0][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
+                    acc[j0][1] = fmaf(acc[j0][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
+                    if constexpr (G > 8) {
+                        acc[j0][2] = fmaf(acc[j0][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
+                        acc[j0][3] = fmaf(acc[j0][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                    }
+                }
+                {
+                    int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                    imma16832(ch, pa[0], b1);
+                    imma16832(cl, pa[1], b1);
+                    imma16832_us(cm, pa[2], b1);
+                    acc[j0 + 1][0] = fmaf(acc[j0 + 1][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
+                    acc[j0 + 1][1] = fmaf(acc[j0 + 1][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
+                    if constexpr (G > 8) {
+                        acc[j0 + 1][2] = fmaf(acc[j0 + 1][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
+                        acc[j0 + 1][3] = fmaf(acc[j0 + 1][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                    }
+                }
+            }
+        }
+        r_nxt = row_of(cell_nn);
+        cell_nn = cell_of((ci + 3) * CH2 + lane);
+        if (more) __syncthreads();
+    }
+    __syncthreads();
+    const float l0 = S.lsum[gid], l1 = (G > 8 && gid + 8 < G) ? S.lsum[gid + 8] : 0.0f;
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    float* attn_base = GATE ? nullptr : (attn + (size_t) qi * n_head * HD + (size_t) kvh * G * HD);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d0 = dim0 + j * 8 + 2 * tig, d1 = d0 + 1;
+        if constexpr (GATE) {
+            const int h0 = kvh * G + gid;
+            const size_t qf0 = (size_t) qi * n_head * 2 * HD + (size_t) h0 * 2 * HD + HD;
+            const size_t o0 = (size_t) qi * ld16 + (size_t) h0 * HD;
+            o16[o0 + d0] = gate_f16(acc[j][0] * i0, qf[qf0 + d0]);
+            o16[o0 + d1] = gate_f16(acc[j][1] * i0, qf[qf0 + d1]);
+            if constexpr (G > 8) {
+                if (gid + 8 < G) {
+                    const int h1 = kvh * G + gid + 8;
+                    const size_t qf1 = (size_t) qi * n_head * 2 * HD + (size_t) h1 * 2 * HD + HD;
+                    const size_t o1 = (size_t) qi * ld16 + (size_t) h1 * HD;
+                    o16[o1 + d0] = gate_f16(acc[j][2] * i1, qf[qf1 + d0]);
+                    o16[o1 + d1] = gate_f16(acc[j][3] * i1, qf[qf1 + d1]);
+                }
+            }
+        } else {
+            attn_base[(size_t) gid * HD + d0] = acc[j][0] * i0;
+            attn_base[(size_t) gid * HD + d1] = acc[j][1] * i0;
+            if constexpr (G > 8) {
+                if (gid + 8 < G) {
+                    attn_base[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                    attn_base[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+                }
+            }
+        }
+    }
+}
+
+template <int G, bool GATE = false>
+bool launch_nvfp4_imma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                       int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                       const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0) {
+    static bool attr[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int bytes = (int) sizeof(SmemNvfp4<G>);
+    if (dev < 0 || dev >= 64) return false;
+    if (!attr[dev]) {
+        if (cudaFuncSetAttribute(prompt_attn_nvfp4_imma_kernel<G, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        cudaFuncSetAttribute(prompt_attn_nvfp4_imma_kernel<G, GATE>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                             60);
+        cudaGetLastError();
+        attr[dev] = true;
+    }
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    const bool dense_fast = pattn_dense_fast_on();
+    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+        prompt_attn_nvfp4_imma_kernel<G, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+            q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+            (int) s.page_size, scale_log2, GATE ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
+            GATE ? (qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
+            GATE ? (o16 + (size_t) q0 * ld16) : nullptr, ld16, dense_fast);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prompt_attn_batch (nvfp4 imma): %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+#endif
 
 #if !defined(__HIPCC__)
 // Queue 6.15: Grouped Sparse QSA Prefill (`prompt_attn_i8v3_2q_kernel`, G = 8, 2 queries/CTA on sm_80+ CUDA,
@@ -3657,6 +4111,15 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
             return v != nullptr && v[0] == '1';
         }();
         if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
+        if (pools.nvfp4) {
+            if (g_pa_imma < 0) {
+                const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
+                g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);
+            }
+            if (!turing && g_pa_imma != 0)
+                return launch_nvfp4_imma<G, GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
+            return launch<G, 5, false, GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
+        }
         return launch<G, 4, false, GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V

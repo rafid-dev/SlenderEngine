@@ -157,9 +157,14 @@ def detect_hardware() -> tuple[str | None, list[str]]:
         try:
             from strata_control import engine_component
             backend = engine_component.detect_backend()[0]
-            archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
-            if backend == "sycl" and not archs:
+            if backend == "cuda":
+                archs = list(engine_component.cuda_archs_present())
+            elif backend == "hip":
+                archs = list(engine_component.hip_archs_present())
+            elif backend == "sycl":
                 archs = sycl_archs_present()
+            else:
+                archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
         except Exception:                                    # noqa: BLE001 - an unknown computer is "no DFlash2", never an error
             pass
         _HARDWARE.append((backend, archs))

@@ -3011,7 +3011,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_nvfp4)
+                        kv_append_nvfp4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
+                                              &st.host);
+                    else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
@@ -3025,13 +3028,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
-                    bool all_hybrid = true, all_q4 = true, all_q8 = true, all_f16 = true;
+                    bool all_hybrid = true, all_nvfp4 = true, all_q4 = true, all_q8 = true, all_f16 = true;
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         all_hybrid = all_hybrid && sx.kv_hybrid;
-                        all_q4 = all_q4 && !sx.kv_hybrid && sx.kv_q4;
-                        all_q8 = all_q8 && !sx.kv_hybrid && !sx.kv_q4 && sx.kv_int8;
-                        all_f16 = all_f16 && !sx.kv_hybrid && !sx.kv_q4 && !sx.kv_int8;
+                        all_nvfp4 = all_nvfp4 && !sx.kv_hybrid && sx.kv_nvfp4;
+                        all_q4 = all_q4 && !sx.kv_hybrid && !sx.kv_nvfp4 && sx.kv_q4;
+                        all_q8 = all_q8 && !sx.kv_hybrid && !sx.kv_nvfp4 && !sx.kv_q4 && sx.kv_int8;
+                        all_f16 = all_f16 && !sx.kv_hybrid && !sx.kv_nvfp4 && !sx.kv_q4 && !sx.kv_int8;
                     }
                     if (all_hybrid) {
                         strata::kernels::KvAppendQ8BatchArgs ka;
@@ -3056,6 +3060,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         kv_append_q8_batch(ka, step_b, kStepCount, kc_b, kc_b, (int) (NKV * HD), s, 1, cs);
                         kv_append_q4_batch(va, step_b, kStepCount, vc_b, vc_b, s, 1, cs);
+                    } else if (all_nvfp4) {
+                        strata::kernels::KvAppendQ4BatchArgs qa;
+                        qa.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            qa.k_q4[i] = sx.k_q4; qa.v_q4[i] = sx.v_q4;
+                            qa.page_table[i] = sx.page_table;
+                            qa.host_k_q4[i] = sx.host.k_q4; qa.host_v_q4[i] = sx.host.v_q4;
+                        }
+                        kv_append_nvfp4_batch(qa, step_b, kStepCount, kc_b, vc_b, s, 2, cs);
                     } else if (all_q4) {
                         strata::kernels::KvAppendQ4BatchArgs qa;
                         qa.n = n;
@@ -3099,7 +3113,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                   kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
                                 kv_append_q4_step(stx.v_q4, stx.v_q4, stx.page_table, step_t, vcur_ + t * NKV * HD,
                                                   vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                            } else if (stx.kv_q4)
+                            } else if (stx.kv_nvfp4)
+                                kv_append_nvfp4_step(stx.k_q4, stx.v_q4, stx.page_table, step_t, kcur_ + t * NKV * HD,
+                                                     vcur_ + t * NKV * HD, s, cs, &stx.host);
+                            else if (stx.kv_q4)
                                 kv_append_q4_step(stx.k_q4, stx.v_q4, stx.page_table, step_t, kcur_ + t * NKV * HD,
                                                   vcur_ + t * NKV * HD, s, cs, &stx.host);
                             else if (stx.kv_int8)
@@ -3121,7 +3138,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_nvfp4)
+                        kv_append_nvfp4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                             vcur_ + t * NKV * HD, s, cs, &st.host);
+                    else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
                     else if (st.kv_int8)

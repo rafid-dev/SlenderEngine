@@ -1181,7 +1181,7 @@ public:
     /// the unbuffered reads of a mapped file one at a time - on a PCIe 4 NVMe (WD SN580) 2 MiB reads at queue depth
     /// 32 measured 2.35 GB/s with experts.bin mapped and 3.57 GB/s without.  After this every file read goes through
     /// read_direct (mapped_blob answers nullptr).  Returns whether the view was closed; `why` says why not.
-    bool drop_mapping(std::string& why);
+    bool drop_mapping(std::string& why, bool open_direct_if_needed = false);
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
@@ -1190,8 +1190,10 @@ public:
     /// the startup.  STRATA_STARTUP_UNBUFFERED=0: the mapped copy (A/B).  False (and `why`) when it does not apply.
     bool begin_startup_unbuffered(std::string& why);
     /// False when the view could not be mapped again: then the file tier stays unbuffered, `why` says so.
-    bool end_startup_unbuffered(std::string& why);
+    bool end_startup_unbuffered(std::string& why, bool keep_unmapped = false);
     bool startup_unbuffered() const { return startup_ub_; }
+    /// Direct unbuffered batch read of `n` (layer, expert) pairs straight into caller-provided `dsts[i]`.
+    bool read_blobs_direct(const std::pair<int32_t, int32_t>* pairs, uint8_t* const* dsts, size_t n) const;
     /// Every expert's bytes (n_layers x n_expert blobs).
     uint64_t expert_bytes() const;
     /// #286, unbuffered: assembles the blobs of these pairs ahead of the `blob` calls that will ask for them (the

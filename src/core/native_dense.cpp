@@ -729,21 +729,25 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
             return true;
         };
+        struct ShardCopy { uint64_t off; const uint8_t* src; uint64_t bytes; };
+        std::vector<ShardCopy> shard_copies;
         auto upload_native_slice = [&](WeightRef& ref, const std::string& label, const uint8_t* src_ptr, uint32_t tensor_type) -> bool {
             const auto bytes = strata::kernels::native_mmvq_weight_bytes(tensor_type, (int) ref.ne0, (int) ref.ne1);
             void* allocation = nullptr;
             const bool carved = arena_ != nullptr && arena_off + arena_round(bytes) <= arena_bytes_;
             cudaError_t status = cudaSuccess;
             if (carved) {
-                allocation = (uint8_t*) arena_ + arena_off;
+                const uint64_t my_off = arena_off;
+                allocation = (uint8_t*) arena_ + my_off;
                 arena_off += arena_round(bytes);
                 arena_payload += bytes;
+                shard_copies.push_back({my_off, src_ptr, bytes});
             } else {
                 status = cudaMalloc(&allocation, bytes);
+                if (status == cudaSuccess)
+                    status = cudaMemcpy(allocation, src_ptr, bytes, cudaMemcpyHostToDevice);
             }
             DevicePtr data(allocation);
-            if (status == cudaSuccess)
-                status = cudaMemcpy(data.get(), src_ptr, bytes, cudaMemcpyHostToDevice);
             if (status != cudaSuccess) {
                 err = "native dense upload " + label + ": " + cudaGetErrorString(status); return false;
             }
@@ -945,6 +949,34 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
                     if (!upload_hc_q8(ref, tensor.name, f32_inject ? q8.data() : gguf.tensor_data(tensor), bytes)) return false;
                 }
+            if (!shard_copies.empty()) {
+                uint64_t min_off = shard_copies[0].off, max_end = 0;
+                for (const auto& sc : shard_copies) {
+                    min_off = (std::min)(min_off, sc.off);
+                    max_end = (std::max)(max_end, sc.off + sc.bytes);
+                }
+                const uint64_t span = max_end - min_off;
+                std::vector<uint8_t> stage((size_t) span, 0);
+                std::atomic<size_t> next_sc{0};
+                const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+                auto cp_fn = [&]() {
+                    for (size_t idx; (idx = next_sc.fetch_add(1, std::memory_order_relaxed)) < shard_copies.size();) {
+                        const auto& sc = shard_copies[idx];
+                        std::memcpy(stage.data() + (sc.off - min_off), sc.src, (size_t) sc.bytes);
+                    }
+                };
+                std::vector<std::thread> cpool;
+                for (unsigned t = 1; t < nt; ++t) cpool.emplace_back(cp_fn);
+                cp_fn();
+                for (auto& th : cpool) th.join();
+                const cudaError_t ust = cudaMemcpy((uint8_t*) arena_ + min_off, stage.data(), (size_t) span,
+                                                   cudaMemcpyHostToDevice);
+                shard_copies.clear();
+                if (ust != cudaSuccess) {
+                    err = std::string("native dense batch upload: ") + cudaGetErrorString(ust);
+                    return false;
+                }
+            }
         }
         if (want_hc_q8) {
             // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept

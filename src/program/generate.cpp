@@ -4947,13 +4947,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
+    if (o.kv == "fp4") o.kv = "nvfp4";
     if (o.kv == "q8_0" || o.kv == "q8" || o.kv == "i8") o.kv = "int8";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "nvfp4") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, nvfp4 or k8v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_nvfp4(o.kv == "nvfp4");   // Native unrotated NVFP4 (E2M1 + UE4M3/16 + FP32 global scale)
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -7441,9 +7443,10 @@ int main(int argc, char** argv) {
                 const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
                 if (r < pages) mode = 1;
             }
-            const bool q4 = strata::core::qsa_kv_q4();
+            const bool nvfp4 = strata::core::qsa_kv_nvfp4();
+            const bool q4 = strata::core::qsa_kv_q4() && !nvfp4;
             const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
+            const bool i8 = strata::core::qsa_kv_int8() && !q4 && !nvfp4;
             std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
             for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
                 qs[(size_t) j].max_cells = o.max_context;
@@ -7451,6 +7454,7 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].n_pages = pages;
                 qs[(size_t) j].kv_int8 = i8;
                 qs[(size_t) j].kv_q4 = q4;
+                qs[(size_t) j].kv_nvfp4 = nvfp4;
                 qs[(size_t) j].kv_hybrid = hyb;
             }
             strata::core::SessionState ss{};
@@ -7981,6 +7985,7 @@ int main(int argc, char** argv) {
             }
             strata::core::qsa_set_kv_int8(true);
             strata::core::qsa_set_kv_q4(false);
+            strata::core::qsa_set_kv_nvfp4(false);
             strata::core::qsa_set_kv_hybrid(false);
             strata::core::SharedKvPoolConfig pcfg;
             pcfg.geometry = g;
@@ -9983,6 +9988,93 @@ int main(int argc, char** argv) {
             }
         }
         int32_t first_l = -1, first_e = -1;
+        if (!per_layer && !lay_fill.mixed_experts && !nib_x.active() && srcp == &src && src.unbuffered()) {
+            // Fast unbuffered GPU pre-fill: admit all slots in exact profile order (preserving slot layout),
+            // then sort by (layer, expert) so read_blobs_direct coalesces contiguous NVMe tensor reads (~6 GiB/s)
+            // double-buffered with async pinned H2D DMA (~13.5 GB/s).
+            struct FillJob { int32_t pl, pe, slot; int64_t bb; };
+            std::vector<FillJob> jobs;
+            jobs.reserve((size_t) want);
+            uint64_t max_bb = 0;
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t pl = profile[(size_t) i].first;
+                const int32_t pe = profile[(size_t) i].second;
+                const int32_t slot = xcache.admit(pl, pe);
+                if (slot == strata::core::kNotResident) break;
+                const int64_t bb = (int64_t) lay_fill.blob_bytes(pl, pe);
+                if (first_l < 0) { first_l = pl; first_e = pe; }
+                jobs.push_back({pl, pe, slot, bb});
+                max_bb = std::max<uint64_t>(max_bb, (uint64_t) bb);
+                fill_bytes += (uint64_t) bb;
+                ++prefilled;
+            }
+            std::sort(jobs.begin(), jobs.end(), [](const FillJob& a, const FillJob& b) {
+                return a.pl != b.pl ? a.pl < b.pl : a.pe < b.pe;
+            });
+            constexpr size_t kPfBatch = 128;
+            const size_t buf_bytes = kPfBatch * (size_t) max_bb;
+            uint8_t* stage[2] = {nullptr, nullptr};
+            cudaStream_t pf_s = nullptr;
+            cudaEvent_t pf_ev[2] = {nullptr, nullptr};
+            bool fast_ok = max_bb > 0 &&
+                           cudaHostAlloc((void**) &stage[0], buf_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                           cudaHostAlloc((void**) &stage[1], buf_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                           cudaStreamCreateWithFlags(&pf_s, cudaStreamNonBlocking) == cudaSuccess &&
+                           cudaEventCreateWithFlags(&pf_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                           cudaEventCreateWithFlags(&pf_ev[1], cudaEventDisableTiming) == cudaSuccess;
+            if (!fast_ok) {
+                (void) cudaGetLastError();
+                if (pf_ev[0]) cudaEventDestroy(pf_ev[0]);
+                if (pf_ev[1]) cudaEventDestroy(pf_ev[1]);
+                if (pf_s) cudaStreamDestroy(pf_s);
+                if (stage[0]) cudaFreeHost(stage[0]);
+                if (stage[1]) cudaFreeHost(stage[1]);
+                // Fallback to synchronous fill on the already-admitted jobs
+                for (const FillJob& j : jobs) {
+                    const uint8_t* b = srcp->blob_stable(j.pl, j.pe);
+                    if (b == nullptr || !xcache.fill_slot_blocking(j.slot, b, err, j.bb)) {
+                        std::fprintf(stderr, "strata generate: the profile fill failed at (%d,%d): %s\n",
+                                     (int) j.pl, (int) j.pe, err.c_str());
+                        return 1;
+                    }
+                }
+            } else {
+                bool ev_armed[2] = {false, false};
+                std::vector<std::pair<int32_t, int32_t>> bpairs;
+                std::vector<uint8_t*> bdsts;
+                bpairs.reserve(kPfBatch);
+                bdsts.reserve(kPfBatch);
+                for (size_t off = 0, bi = 0; off < jobs.size(); off += kPfBatch, ++bi) {
+                    const size_t cnt = std::min<size_t>(kPfBatch, jobs.size() - off);
+                    const int sidx = (int) (bi & 1u);
+                    if (ev_armed[sidx]) (void) cudaEventSynchronize(pf_ev[sidx]);
+                    bpairs.clear();
+                    bdsts.clear();
+                    for (size_t k = 0; k < cnt; ++k) {
+                        bpairs.emplace_back(jobs[off + k].pl, jobs[off + k].pe);
+                        bdsts.push_back(stage[sidx] + k * (size_t) max_bb);
+                    }
+                    if (!src.read_blobs_direct(bpairs.data(), bdsts.data(), cnt)) {
+                        std::fprintf(stderr, "strata generate: unbuffered profile fill read failed at batch %zu\n", bi);
+                        return 1;
+                    }
+                    for (size_t k = 0; k < cnt; ++k) {
+                        if (!xcache.fill_slot(jobs[off + k].slot, bdsts[k], (void*) pf_s, err, jobs[off + k].bb)) {
+                            std::fprintf(stderr, "strata generate: unbuffered profile fill H2D copy failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
+                    (void) cudaEventRecord(pf_ev[sidx], pf_s);
+                    ev_armed[sidx] = true;
+                }
+                (void) cudaStreamSynchronize(pf_s);
+                cudaEventDestroy(pf_ev[0]);
+                cudaEventDestroy(pf_ev[1]);
+                cudaStreamDestroy(pf_s);
+                cudaFreeHost(stage[0]);
+                cudaFreeHost(stage[1]);
+            }
+        } else
         for (int64_t i = 0; i < want; ++i) {
             const int32_t pl = profile[(size_t) i].first;
             const int32_t pe = profile[(size_t) i].second;
@@ -11990,8 +12082,16 @@ int main(int argc, char** argv) {
         if (src.startup_unbuffered()) {
             std::string why;
             const auto end_t0 = std::chrono::steady_clock::now();
-            startup_kept = !src.end_startup_unbuffered(why);
-            if (startup_kept) std::fprintf(stderr, "strata generate: WARNING: %s\n", why.c_str());
+            const bool keep_gguf_ub =
+#if defined(_WIN32)
+                (src.gguf_mode() && !o.ple_gguf.empty() && o.ple_io == "direct");
+#else
+                false;
+#endif
+            startup_kept = !src.end_startup_unbuffered(why, keep_gguf_ub);
+            if (startup_kept && !keep_gguf_ub) std::fprintf(stderr, "strata generate: WARNING: %s\n", why.c_str());
+            else if (keep_gguf_ub)
+                std::fprintf(stderr, "strata generate: the startup reads are done: GGUF views kept closed (%s)\n", why.c_str());
             else
                 std::fprintf(stderr, "strata generate: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count());
@@ -12093,10 +12193,17 @@ int main(int argc, char** argv) {
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
-    // it exists NTFS serves the unbuffered reads one at a time (drop_mapping).  STRATA_KEEP_MAPPING=1 keeps it (A/B).
-    if (srcp == &src && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
+    // it exists NTFS serves the unbuffered reads one at a time (drop_mapping).  Also drop GGUF views on Windows when
+    // --ple-io direct shares a monolithic GGUF with --resident-experts so NTFS does not serialize PLE NVMe reads.
+    const bool win_ple_direct_gguf =
+#if defined(_WIN32)
+        (srcp == &src && src.gguf_mode() && src.complement_ready() && !o.ple_gguf.empty() && o.ple_io == "direct");
+#else
+        false;
+#endif
+    if (srcp == &src && (src.unbuffered() || win_ple_direct_gguf) && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
         std::string why;
-        const bool dropped = src.drop_mapping(why);
+        const bool dropped = src.drop_mapping(why, win_ple_direct_gguf);
         std::fprintf(stderr, "strata generate: the mapped view of the experts %s (%s)\n",
                      dropped ? "is closed" : "stays open", why.c_str());
         // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
@@ -23180,7 +23287,10 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_nvfp4) {
+                        const int64_t q4b = (int64_t) strata::kernels::kv_nvfp4_bytes_per_head((int) qs.head_dim);
+                        a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

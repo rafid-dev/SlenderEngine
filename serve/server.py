@@ -3767,8 +3767,7 @@ def drafting_card_class() -> str:
     if not _CARD_CLASS:
         archs: list[str] = []
         try:
-            from strata_control import engine_component
-            archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
+            _, archs = drafting.detect_hardware()
         except Exception:                                    # noqa: BLE001 - an unknown card is the "other" class, never an error
             pass
         _CARD_CLASS.append(drafting.card_class(archs))

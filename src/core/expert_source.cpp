@@ -3049,9 +3049,12 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
 #endif
 }
 
-bool FileExpertSource::drop_mapping(std::string& why) {
+bool FileExpertSource::drop_mapping(std::string& why, bool open_direct_if_needed) {
 #if defined(_WIN32)
-    if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }
+    if (direct_.empty()) {
+        if (!open_direct_if_needed) { why = "the reads are not unbuffered"; return false; }
+        if (!open_direct(why)) return false;
+    }
     if (!role_ptr_.empty() || !maps_.empty()) {
         // the GGUF in place: nothing in the engine reads the shards through these views any more (the token embedding is
         // copied into pinned host memory at load, the dense weights and the head into VRAM, the PLE table has its own
@@ -3109,13 +3112,48 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
         why = "STRATA_STARTUP_UNBUFFERED=0";
         return false;
     }
-    if (base_ == nullptr || unmapped_ || startup_ub_ || !role_ptr_.empty() || !maps_.empty() || paths_.size() != 1 ||
-        layer_blob_bytes_.empty()) {
-        why = "experts.bin only";
+    if (unmapped_ || startup_ub_ || layer_blob_bytes_.empty()) {
+        why = "not eligible";
         return false;
     }
     if (!direct_.empty()) { why = "the file tier reads unbuffered already"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
+    // GGUF mode (!maps_.empty() && !role_ptr_.empty()): close the mapped GGUF views now so both GPU pre-fill and
+    // pin_cache_complement read unbuffered at full NVMe bandwidth (~6 GiB/s) without NTFS mapping serialization or
+    // standby working-set bloat.
+    if (!maps_.empty() && !role_ptr_.empty()) {
+        std::vector<uint8_t> ref((size_t) expert_blob_bytes(0, 0));
+        if (!copy_from_files(0, 0, ref.data())) { why = "could not read reference GGUF blob"; return false; }
+        std::string fail;
+        if (!open_direct(fail)) { why = fail; return false; }
+        std::vector<uint8_t> probe(ref.size());
+        const Fill f{0, 0, 0, probe.data()};
+        const bool probe_ok = read_direct(&f, 1) && std::memcmp(probe.data(), ref.data(), ref.size()) == 0;
+        if (!probe_ok) {
+            for (void* d : direct_) close_direct(d);
+            direct_.clear();
+            why = "unbuffered GGUF probe differed from mapping";
+            return false;
+        }
+        if (!drop_mapping(fail, /*open_direct_if_needed=*/false)) {
+            for (void* d : direct_) close_direct(d);
+            direct_.clear();
+            why = fail;
+            return false;
+        }
+        startup_ub_ = true;
+        startup_blob_bytes_ = file_blob_bytes_.load();
+        startup_us_ = file_us_.load();
+        char note[128];
+        std::snprintf(note, sizeof note, "GGUF views closed for unbuffered startup; %.0f ms",
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        why = note;
+        return true;
+    }
+    if (base_ == nullptr || !role_ptr_.empty() || !maps_.empty() || paths_.size() != 1) {
+        why = "experts.bin or GGUF only";
+        return false;
+    }
     const uint8_t* m = mapped_blob(0, 0);   // the first blob as the mapping reads it, for the check below
     if (m == nullptr) { why = "the first blob is not mapped"; return false; }
     const std::vector<uint8_t> ref(m, m + (size_t) layer_blob_bytes_[0]);
@@ -3159,9 +3197,13 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
 #endif
 }
 
-bool FileExpertSource::end_startup_unbuffered(std::string& why) {
+bool FileExpertSource::end_startup_unbuffered(std::string& why, bool keep_unmapped) {
     if (!startup_ub_) return true;
     startup_ub_ = false;
+    if (keep_unmapped || !maps_.empty()) {
+        why = "kept unbuffered for GGUF direct I/O";
+        return false;
+    }
     // the view first: closing the unbuffered handles beside a buffered one purges nothing
     if (!map_view(why)) {
         why += ": the file tier reads it unbuffered";
@@ -3222,6 +3264,16 @@ bool FileExpertSource::map_view(std::string& why) {
     why = "Windows only";
     return false;
 #endif
+}
+
+bool FileExpertSource::read_blobs_direct(const std::pair<int32_t, int32_t>* pairs, uint8_t* const* dsts, size_t n) const {
+    if (n == 0) return true;
+    if (direct_.empty() || pairs == nullptr || dsts == nullptr) return false;
+    std::vector<Fill> fills;
+    fills.reserve(n);
+    for (size_t i = 0; i < n; ++i)
+        fills.push_back({0, (int64_t) pairs[i].first, (int64_t) pairs[i].second, dsts[i]});
+    return read_direct(fills.data(), fills.size());
 }
 
 bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
@@ -4388,10 +4440,8 @@ bool FileExpertSource::pin_cache_complement(
     }
 #if defined(_WIN32)
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
-    // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
-    // (20.7 GiB before the start).  Trimmed, they move to the standby list (still cached, counted as available).
-    // Resident mode only: nothing else calls this function.  Locked/pinned pages stay; the rest fault back softly.
-    {
+    // counts those file pages in this process's working set, not as available. Skip when pre-fill read unbuffered.
+    if (direct_.empty()) {
         uint64_t before = 0, after = 0;
         const bool read_before = available_memory_bytes(before);
         (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
@@ -4908,6 +4958,29 @@ bool FileExpertSource::pin_cache_complement(
             const uint64_t alloc_bytes = (bytes + kPage - 1) / kPage * kPage;
 #if defined(_WIN32)
             arena = _aligned_malloc((size_t) alloc_bytes, (size_t) kPage);
+            if (arena != nullptr && pin && !paced && alloc_bytes >= (64ull << 20)) {
+                // Pre-touch 4 KiB pages across 8 threads so Windows commits physical pages in parallel (~0.2 s)
+                // instead of serial single-threaded faults inside cudaHostRegister + VirtualLock.
+                const auto touch_t0 = std::chrono::steady_clock::now();
+                constexpr unsigned kTouchThr = 8;
+                const uint64_t total_pages = alloc_bytes / kPage;
+                const uint64_t per_thr = (total_pages + kTouchThr - 1) / kTouchThr;
+                std::vector<std::thread> tpool;
+                tpool.reserve(kTouchThr - 1);
+                auto touch_fn = [&](unsigned tid) {
+                    const uint64_t p0 = tid * per_thr;
+                    const uint64_t p1 = std::min(total_pages, p0 + per_thr);
+                    volatile uint8_t* p = (volatile uint8_t*) arena;
+                    for (uint64_t pg = p0; pg < p1; ++pg) p[pg * kPage] = 0;
+                };
+                for (unsigned t = 1; t < kTouchThr; ++t) tpool.emplace_back(touch_fn, t);
+                touch_fn(0);
+                for (auto& th : tpool) th.join();
+                if (std::getenv("STRATA_TRACE") != nullptr)
+                    std::fprintf(stderr, "strata trace: parallel pre-touch of %.2f GiB in %.2f s\n",
+                                 (double) alloc_bytes / 1073741824.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - touch_t0).count());
+            }
 #else
             {
                 void* aligned = nullptr;
@@ -4939,6 +5012,7 @@ bool FileExpertSource::pin_cache_complement(
                 // read by the GPU over PCIe (--pcie-frac) and copied by DMA; only the rest is locked in the working
                 // set (the registered prefix is page-locked by the driver already - locking it twice made the next
                 // device allocation fail).
+                const auto reg_t0 = std::chrono::steady_clock::now();
                 if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the
@@ -5055,25 +5129,38 @@ bool FileExpertSource::pin_cache_complement(
                 }
                 if (!paced)
                     lock_off = partial_pin > 0 ? std::min<uint64_t>(bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
-                // Lock the non-pinned RAM tail immediately after cudaHostRegister so Windows/Linux cannot page out
-                // the cold RAM experts when the user switches apps.
-                const strata::platform::LockResult lr =
-                    lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
-                                     : strata::platform::LockResult{true, 0, ""};
-                locked = lr.locked_bytes;
-                if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
-                if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
+                if (std::getenv("STRATA_TRACE") != nullptr)
+                    std::fprintf(stderr, "strata trace: cudaHostRegister(%.2f GiB) in %.2f s\n",
+                                 (double) partial_pin / 1073741824.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count());
+                // When copying unbuffered on Windows, overlap lock_resident(RAM tail [lock_off, bytes)) on a helper
+                // thread with Phase 1 of the unbuffered copy ([0, lock_off), disjoint VA range) so the ~1.6 s
+                // VirtualLock disappears completely off the startup critical path.
+                const bool overlap_lock = (!direct_.empty() && lock_off > 0 && lock_off < bytes);
+                if (!overlap_lock) {
+                    const auto lock_t0 = std::chrono::steady_clock::now();
+                    const strata::platform::LockResult lr =
+                        lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
+                                         : strata::platform::LockResult{true, 0, ""};
+                    if (std::getenv("STRATA_TRACE") != nullptr)
+                        std::fprintf(stderr, "strata trace: lock_resident(%.2f GiB) in %.2f s\n",
+                                     (double) (bytes > lock_off ? bytes - lock_off : 0) / 1073741824.0,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - lock_t0).count());
+                    locked = lr.locked_bytes;
+                    if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+                    if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
 #if defined(_WIN32)
-                    std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
-                                         "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
-                                         "to free standby RAM without closing apps\n",
-                                 (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
-                                 lr.note.c_str());
+                        std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
+                                             "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
+                                             "to free standby RAM without closing apps\n",
+                                     (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
+                                     lr.note.c_str());
 #else
-                    std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
-                                         "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
-                                 (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
+                        std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
+                                             "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
+                                     (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
 #endif
+                    }
                 }
             }
         }
@@ -5089,6 +5176,18 @@ bool FileExpertSource::pin_cache_complement(
         return false;
     }
 #endif
+    // Overlapped tail VirtualLock: locks [lock_off, bytes) while Phase 1 copies [0, lock_off).
+    const bool overlap_lock_active = (pin && !direct_.empty() && !pinned_ok && lock_off > 0 && lock_off < bytes && locked == 0);
+    strata::platform::LockResult bg_lr{true, 0, ""};
+    double bg_lock_sec = 0.0;
+    std::thread bg_lock_thr;
+    if (overlap_lock_active) {
+        bg_lock_thr = std::thread([&]() {
+            const auto lt0 = std::chrono::steady_clock::now();
+            bg_lr = strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off);
+            bg_lock_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - lt0).count();
+        });
+    }
     std::atomic<int64_t> next_layer{0}, layers_done{0};
     std::atomic<uint64_t> copied{0};
     std::atomic<bool> failed{false};
@@ -5100,101 +5199,114 @@ bool FileExpertSource::pin_cache_complement(
         if (fail_msg.empty()) fail_msg = m;
         failed.store(true);
     };
-    auto worker = [&]() {
-        for (;;) {
-            const int64_t layer = next_layer.fetch_add(1);
-            if (layer >= n_layers_ || failed.load()) return;
-            std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
-            auto flush = [&]() {
-                if (batch.empty()) return true;
-                bool ok = read_direct(batch.data(), batch.size());
-                for (size_t i = 0; !ok && i < batch.size(); ++i)
-                    if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
-                uint64_t bsum = 0;
-                for (const Fill& bf : batch) bsum += expert_blob_bytes(bf.layer, bf.e);
-                copied.fetch_add(bsum);
-                batch.clear();
-                return true;
-            };
-            if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
-                std::vector<std::pair<int32_t, int32_t>> ahead;
-                for (int64_t expert = 0; expert < n_expert_; ++expert)
-                    if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
-                        ahead.emplace_back((int32_t) layer, (int32_t) expert);
-                (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
-            }
-            for (int64_t expert = 0; expert < n_expert_; ++expert) {
-                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-                const uint64_t offset = offsets[index];
-                if (offset == kNoComplement) continue;
-                const uint64_t blob_bytes = expert_blob_bytes(layer, expert);
-                if (offset > bytes || blob_bytes > bytes - offset) {
-                    fail("FileExpertSource: invalid blob bounds while building the cache complement");
-                    return;
+    auto run_copy_pass = [&](int phase_filter) {
+        next_layer.store(0);
+        auto worker = [&]() {
+            for (;;) {
+                const int64_t layer = next_layer.fetch_add(1);
+                if (layer >= n_layers_ || failed.load()) return;
+                std::vector<Fill> batch;   // #286, unbuffered: whole layer merged into contiguous 32 MiB reads
+                auto flush = [&]() {
+                    if (batch.empty()) return true;
+                    bool ok = read_direct(batch.data(), batch.size());
+                    for (size_t i = 0; !ok && i < batch.size(); ++i)
+                        if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
+                    uint64_t bsum = 0;
+                    for (const Fill& bf : batch) bsum += expert_blob_bytes(bf.layer, bf.e);
+                    copied.fetch_add(bsum);
+                    batch.clear();
+                    return true;
+                };
+                if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
+                    std::vector<std::pair<int32_t, int32_t>> ahead;
+                    for (int64_t expert = 0; expert < n_expert_; ++expert)
+                        if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
+                            ahead.emplace_back((int32_t) layer, (int32_t) expert);
+                    (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
                 }
-                uint8_t* dst = (uint8_t*) host + (size_t) offset;
-                if (!direct_.empty()) {
-                    batch.push_back({0, layer, expert, dst});
-                    if (batch.size() == 32 && !flush()) {
-                        fail("FileExpertSource: an expert could not be read while building the cache complement");
+                for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                    const uint64_t offset = offsets[index];
+                    if (offset == kNoComplement) continue;
+                    const uint64_t blob_bytes = expert_blob_bytes(layer, expert);
+                    if (offset > bytes || blob_bytes > bytes - offset) {
+                        fail("FileExpertSource: invalid blob bounds while building the cache complement");
                         return;
                     }
-                    continue;
+                    if (phase_filter == 1 && offset + blob_bytes > lock_off) continue;
+                    if (phase_filter == 2 && offset + blob_bytes <= lock_off) continue;
+                    uint8_t* dst = (uint8_t*) host + (size_t) offset;
+                    if (!direct_.empty()) {
+                        batch.push_back({0, layer, expert, dst});
+                        if (batch.size() == 256 && !flush()) {
+                            fail("FileExpertSource: an expert could not be read while building the cache complement");
+                            return;
+                        }
+                        continue;
+                    }
+                    if (!copy_from_files(layer, expert, dst)) {
+                        fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                        return;
+                    }
+                    copied.fetch_add(blob_bytes);
                 }
-                if (!copy_from_files(layer, expert, dst)) {
-                    fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                if (!flush()) {
+                    fail("FileExpertSource: an expert could not be read while building the cache complement");
                     return;
                 }
-                copied.fetch_add(blob_bytes);
-            }
-            if (!flush()) {
-                fail("FileExpertSource: an expert could not be read while building the cache complement");
-                return;
-            }
 #if !defined(_WIN32)
-            if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
-            const uint64_t layer_offset = layer_offsets_[(size_t) layer];
-            const uint64_t layer_bytes = strata::kernels::cpu::expert_layout().layer_total_bytes(layer);
-            const uint64_t layer_end = layer_offset + layer_bytes;
-            const uint64_t page = (uint64_t) page_size;
-            const uint64_t advice_start = layer_offset - layer_offset % page;
-            const uint64_t end_remainder = layer_end % page;
-            const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
-            const uint64_t advice_end = extra > mapped_bytes_ - layer_end ? mapped_bytes_ : layer_end + extra;
-            if (advice_end > advice_start &&
-                madvise((void*) (base_ + (size_t) advice_start), (size_t) (advice_end - advice_start), MADV_DONTNEED) != 0) {
-                fail("FileExpertSource: madvise could not release mapped expert layer " + std::to_string(layer));
-                return;
-            }
+                if (phase_filter == 0 && role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
+                const uint64_t layer_offset = layer_offsets_[(size_t) layer];
+                const uint64_t layer_bytes = strata::kernels::cpu::expert_layout().layer_total_bytes(layer);
+                const uint64_t layer_end = layer_offset + layer_bytes;
+                const uint64_t page = (uint64_t) page_size;
+                const uint64_t advice_start = layer_offset - layer_offset % page;
+                const uint64_t end_remainder = layer_end % page;
+                const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
+                const uint64_t advice_end = extra > mapped_bytes_ - layer_end ? mapped_bytes_ : layer_end + extra;
+                if (advice_end > advice_start &&
+                    madvise((void*) (base_ + (size_t) advice_start), (size_t) (advice_end - advice_start), MADV_DONTNEED) != 0) {
+                    fail("FileExpertSource: madvise could not release mapped expert layer " + std::to_string(layer));
+                    return;
+                }
 #if !defined(__APPLE__)   // macOS has no posix_fadvise; the madvise above already released the mapping
-            if (posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
-                fail("FileExpertSource: posix_fadvise could not release expert layer " + std::to_string(layer));
-                return;
-            }
+                if (posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
+                    fail("FileExpertSource: posix_fadvise could not release expert layer " + std::to_string(layer));
+                    return;
+                }
 #endif
-            }
+                }
 #endif
-            const int64_t done = layers_done.fetch_add(1) + 1;
+                if (phase_filter != 1) {
+                    const int64_t done = layers_done.fetch_add(1) + 1;
 #if defined(_WIN32)
-            // R5070: the copy reads through the mapped view, and Windows counts those file pages in this process's working
-            // set, not as available: on the owner's 64 GB PC (8 GiB headroom asked for) available RAM fell to 0.9 GiB for
-            // ~10 s during the copy.  Every 4 layers the mapped pages go to the standby list (VirtualUnlock on pages that
-            // are not locked does exactly that; the same call runs once after the copy below).  No data changes.
-            if (done % 4 == 0 && direct_.empty() && maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
-            if (done % 4 == 0 && direct_.empty()) for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+                    if (done % 4 == 0 && direct_.empty() && maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
+                    if (done % 4 == 0 && direct_.empty()) for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
 #endif
-            if (done % 8 == 0 || done == n_layers_)
-                std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
-                             (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
-                             std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
-        }
-    };
-    {
+                    if (done % 8 == 0 || done == n_layers_)
+                        std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
+                                     (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
+                }
+            }
+        };
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
         for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
         worker();
         for (auto& t : pool) t.join();
+    };
+    if (overlap_lock_active) {
+        run_copy_pass(1);   // [0, lock_off) pinned prefix while bg_lock_thr locks [lock_off, bytes)
+        if (bg_lock_thr.joinable()) bg_lock_thr.join();
+        locked = bg_lr.locked_bytes;
+        if (!bg_lr.note.empty()) note += (note.empty() ? "" : "; ") + bg_lr.note;
+        if (std::getenv("STRATA_TRACE") != nullptr)
+            std::fprintf(stderr, "strata trace: overlapped lock_resident(%.2f GiB) finished in %.2f s (hidden behind prefix copy)\n",
+                         (double) (bytes - lock_off) / 1073741824.0, bg_lock_sec);
+        if (!failed.load()) run_copy_pass(2);   // [lock_off, bytes) locked tail
+    } else {
+        run_copy_pass(0);
     }
     std::fflush(stderr);
     if (failed.load()) {
@@ -5520,7 +5632,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
     const bool eligible = requested && !auto_blocked &&
                           rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
-                          complement_pinned_ && !complement_partial_ && !through_padded_ &&
+                          complement_pinned_ && !through_padded_ &&
                           !strata::kernels::cpu::active_numa_split().on &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t plain_total = (size_t) n * (size_t) blob;
@@ -5543,6 +5655,11 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     xstage_ = (uint8_t*) p;
     xstage_cap_ = n;
     xstage_blob_ = blob;
+    if (requested && !eligible && std::getenv("STRATA_TRACE") != nullptr) {
+        std::fprintf(stderr, "strata trace: exchange rotation skipped: auto_blocked=%d rotate_total=%llu pinned=%d through=%d host=%d dev=%d bytes=%llu\n",
+                     (int) auto_blocked, (unsigned long long) rotate_total, (int) complement_pinned_, (int) through_padded_,
+                     (int) (complement_host_ != nullptr), (int) (complement_device_ != nullptr), (unsigned long long) complement_bytes_);
+    }
     if (requested && (rotate_explicit || eligible)) {
         std::string reason = "requires a fully mapped/pinned RAM complement";
         void* device = nullptr;
@@ -5555,7 +5672,8 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                     sizes[i] = layer < layer_blob_bytes_.size() ? layer_blob_bytes_[layer] : 0;
                 }
                 if (exchange_storage_.initialize_sized(complement_offsets_, sizes, (uint8_t*)complement_host_, complement_device_,
-                        complement_bytes_, xstage_, (const uint8_t*)device, (uint64_t)total, (size_t)n, (size_t)bounce, reason)) {
+                        complement_bytes_, xstage_, (const uint8_t*)device, (uint64_t)total, (size_t)n, (size_t)bounce, reason,
+                        complement_partial_ ? complement_pin_limit_ : complement_bytes_)) {
                     std::fprintf(stderr, "FileExpertSource: exchange buffer rotation enabled: %lld buffers in %zu block sizes "
                                          "(largest %llu bytes, %.2f GiB page-locked); no host commit memcpy\n",
                                  (long long)n, exchange_storage_.block_sizes(), (unsigned long long)blob,
@@ -6069,7 +6187,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
+    if (exchange_storage_.active()) return exchange_storage_.resident(index).device != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;

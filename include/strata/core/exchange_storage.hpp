@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -76,7 +77,8 @@ public:
     bool initialize_sized(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& sizes,
                           uint8_t* resident_host, const uint8_t* resident_device, uint64_t resident_bytes,
                           uint8_t* exchange_host, const uint8_t* exchange_device, uint64_t exchange_bytes,
-                          size_t count, size_t bounce, std::string& error) {
+                          size_t count, size_t bounce, std::string& error,
+                          uint64_t resident_pin_limit = std::numeric_limits<uint64_t>::max()) {
         error.clear();
         if (active()) { error = "exchange storage already initialized"; return false; }
         if (!resident_host || !resident_device || !exchange_host || !exchange_device || !count || bounce > count ||
@@ -101,7 +103,8 @@ public:
                 error = "invalid resident slot"; return false;
             }
             experts[i].store(buffers.size(), std::memory_order_relaxed);
-            buffers.push_back({resident_host + (size_t) at, resident_device + (size_t) at});
+            const uint8_t* dev = (at + sizes[i] <= resident_pin_limit) ? (resident_device + (size_t) at) : nullptr;
+            buffers.push_back({resident_host + (size_t) at, dev});
             buffer_bytes.push_back((size_t) sizes[i]);
             spans.emplace_back(at, sizes[i]);
         }
@@ -158,6 +161,16 @@ public:
         if (spare_id == kAbsent || incoming_slot == kAbsent || experts_[out].load(std::memory_order_acquire) != kAbsent ||
             buffer_bytes_[incoming_slot] != bytes || expert_bytes_[out] != bytes || buffers_[spare_id].host != staged)
             return false;
+        // Partial-pin safety: spares must remain pinned/mapped for async GPU->host DMA. If `incoming_slot` lives
+        // in the unpinned RAM tail (`device == nullptr`), copy `staged` into `incoming_slot` and hand `incoming_slot`
+        // to `out` instead of returning an unpinned buffer to `spares_`.
+        if (buffers_[incoming_slot].device == nullptr) {
+            std::memcpy(buffers_[incoming_slot].host, staged, bytes);
+            experts_[out].store(incoming_slot, std::memory_order_release);
+            experts_[in].store(kAbsent, std::memory_order_release);
+            ++exchanges_;
+            return true;
+        }
         // A background router lookahead can query residency to skip redundant
         // file prefetches. Publish one atomic slot ID; the pointer/alias pair is
         // immutable. Actual compute readers still obey the completion contract.

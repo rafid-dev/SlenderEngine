@@ -207,6 +207,26 @@ __global__ void kv_append_q4_batch_kernel(KvAppendQ4BatchArgs args, const int32_
         vk_q4_store(is_v ? args.host_v_q4[j] : args.host_k_q4[j], ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
 }
 
+__global__ void kv_append_nvfp4_batch_kernel(KvAppendQ4BatchArgs args, const int32_t* __restrict__ step, int step_stride,
+                                             int planes, const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                             int kv_heads, int head_dim, int page_size) {
+    const int j = (int) (blockIdx.z / (unsigned) planes);
+    if (j >= args.n) return;
+    const bool is_v = planes > 1 && ((blockIdx.z % (unsigned) planes) == 1u);
+    const long long pos = (long long) __ldg(step + (long long) j * step_stride + kStepPos);
+    const int h = (int) blockIdx.x, b = (int) blockIdx.y, t = (int) threadIdx.x;
+    const long long step_off = (long long) j * kv_heads * head_dim;
+    const float* src128 = (is_v ? vcur : kcur) + step_off + h * head_dim + b * QK_NVFP4;
+    uint16_t packed; uint8_t dc; float gs;
+    nvfp4_quant_128(src128, t, packed, dc, gs);
+    const long long page = (long long) args.page_table[j][pos / page_size];
+    if (page >= 0)
+        nvfp4_store_128(is_v ? args.v_q4[j] : args.k_q4[j], (page * kv_heads + h) * page_size + (pos % page_size), b, t, packed, dc, gs);
+    if (args.host_k_q4[j] != nullptr)
+        nvfp4_store_128(is_v ? args.host_v_q4[j] : args.host_k_q4[j],
+                        ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, packed, dc, gs);
+}
+
 __global__ void kv_append_f16_batch_kernel(KvAppendF16BatchArgs args, const int32_t* __restrict__ step, int step_stride,
                                            const float* __restrict__ kcur, const float* __restrict__ vcur,
                                            int kv_heads, int head_dim, int page_size) {
@@ -1757,6 +1777,19 @@ void kv_append_q4_batch(const KvAppendQ4BatchArgs& args, const int32_t* step, in
     kv_append_q4_batch_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
         args, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_q4_batch");
+}
+
+void kv_append_nvfp4_batch(const KvAppendQ4BatchArgs& args, const int32_t* step, int step_stride,
+                           const float* kcur, const float* vcur, const QsaShapes& s, int planes, void* stream) {
+    if (args.n < 1 || args.n > kGdnMaxGroups || (planes != 1 && planes != 2) ||
+        s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "kv_append_nvfp4_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK_NVFP4), (unsigned) (args.n * planes));
+    kv_append_nvfp4_batch_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        args, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_nvfp4_batch");
 }
 
 void kv_append_f16_batch(const KvAppendF16BatchArgs& args, const int32_t* step, int step_stride,
