@@ -5009,6 +5009,13 @@ class Service:
             self.parser_cls = inkling.InklingOutputParser
             self._force_text = inkling.to_inkling_force
             self.reasoning_close, self.reasoning_wrap_up = inkling.REASONING_CLOSE, inkling.REASONING_WRAP_UP
+        elif family == "gemma4":
+            # after a tool call Gemma 4 opens the tool's answer itself: that token ends its turn, or it writes the result
+            stop = end_token_ids(self.tok)
+            marker = one_token_id(self.tok, "<|tool_response>")
+            if marker is not None:
+                stop.add(marker)
+            self.stop_ids = stop
         import serve.frontend as _frontend
         _frontend.use_family(family, template=self.template)
 
