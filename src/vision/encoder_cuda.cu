@@ -124,6 +124,7 @@ bool probe_device(std::string& err) {
     return true;
 }
 
+#if !defined(STRATA_USE_HIP)   // HIP has no driver entry points (and nothing here calls this)
 void* current_context() {
     if (cudaFree(nullptr) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -143,6 +144,7 @@ void* current_context() {
     void* ctx = nullptr;
     return reinterpret_cast<int (*)(void**)>(fn)(&ctx) == 0 ? ctx : nullptr;
 }
+#endif
 
 #define CK(x)                                                                                             \
     do {                                                                                                  \
