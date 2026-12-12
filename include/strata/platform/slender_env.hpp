@@ -144,7 +144,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_QSA_SHARED_KV",         "1",      "decode",  false, "Shared-KV multi-query QSA decode attention on CUDA (0 opts out)"},
     {"SLENDER_QSA_MTP_SHARE",         "1",      "decode",  true,  "Share row 0 QSA top-k KV selection across speculative verify window rows (0 opts out for exact per-row top-k)"},
     {"SLENDER_TOPK_SPLIT_MIN_BLOCKS", "auto",   "decode",  false, "Minimum KV block count to engage multi-CTA split QSA top-k selection"},
-    {"SLENDER_HC_V2",                 "1",      "decode",  false, "Fused v2 hyper-connection GEMV on sm_80+ CUDA (0 opts out)"},
+    {"SLENDER_HC_V2",                 "0",      "decode",  false, "Opt-in fused v2 hyper-connection GEMV on sm_80+ CUDA (1 enables; forces MTP sync because hc_v2 uses a single global g_bar)"},
     {"SLENDER_GR_DOWN_NOSPILL",       "1",      "decode",  false, "Spill-free Q8_0 HC-down kernel (STACK:0 LOCAL:0 across T=1..8 on CUDA; 0 opts out)"},
     {"SLENDER_HC_Q8_UP_FAST",         "auto",   "decode",  false, "Fast PDL + cp.async INT8 TC Q8_0 HC-up kernel (1=sm_90+ DSM cluster, 2=no cluster on sm_80..89, 0=off; 0-ULP exact vs TC up)"},
     {"SLENDER_DENSE_I8_TC",           "0",      "decode",  false, "Opt-in INT8 Tensor Core dense decode (+8.4% decode boost at T>=3 on sm_80+ CUDA; non-bitwise vs T=1; 1 enables)"},

@@ -4539,7 +4539,7 @@ static int hc_q8_tc_mode() {
 }
 
 #if !defined(__HIPCC__)
-// Wave 2A (SLENDER_HC_V2=1 default on sm_80+ CUDA for N=2048, HC=4, LR=256, T=1..8):
+// Wave 2A (SLENDER_HC_V2=1 opt-in on sm_80+ CUDA for N=2048, HC=4, LR=256, T=1..8):
 // Single-launch coalesced 0-ULP bit-exact FP32 Q8_0 hyper-connection read (replaces the 3-kernel
 // gr_down_q8_v2 + gr_mid_q8 + gr_up_q8_v2 chain and eliminates the 144-block 2-wave tail + per-group q8_cnt atomics):
 //   - 64 virtual blocks x 256 threads (2 blocks/SM on 36-SM sm_120 RTX 5060 Ti and 60-SM sm_89 RTX 4070 Ti; WALK=true
@@ -5016,10 +5016,14 @@ gr_hc_q8_v2_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg)
     } while (WALK && (vb += (int) grid) < BLOCKS);
 }
 
+// Opt-in (HC_V2 unset => off). hc_v2 syncs through a single global software grid barrier g_bar, which the verifier
+// stream and the MTP drafter stream can hit concurrently (STRATA_MTP_ZERO_SYNC leaves drafter hc_v2 launches in
+// flight when the verify window starts), corrupting the barrier and producing NaN logits (#879). It is also
+// non-cooperative, so it relies on all blocks being co-resident.
 static bool env_on() {
     static const bool on = [] {
         const char* v = slender::env_get("HC_V2");
-        if (v == nullptr) return true;
+        if (v == nullptr) return false;
         return slender::env_truthy(v);
     }();
     return on;
