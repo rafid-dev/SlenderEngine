@@ -1162,13 +1162,6 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
     const size_t row_stride = (size_t) h_v * S;
 
     float s[RPG];
-    if constexpr (RO_STATE) {
-        // Verify windows never mutate `state`: prefetch the state tensor before pdl_wait() to hide DRAM latency behind conv/SiLU.
-        const StateT* base_ro = state_ + ((size_t) (rg * RPG) * h_v + head) * S + col;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base_ro[r * row_stride]);
-    }
-
     pdl_wait();
     StateT* STRATA_PDL_RESTRICT state = state_;
     const float* STRATA_PDL_RESTRICT hbuf = hbuf_;
@@ -1179,10 +1172,8 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
 
     const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
     StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-    if constexpr (!RO_STATE) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
-    }
+    for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
 
     const float inv_sqrt_s = rsqrtf((float) S);
     for (int t = 0; t < n; ++t) {
@@ -1218,6 +1209,7 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
             if (rg == 0 && t >= t_out_begin)
                 y[(size_t) t * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
         }
+        __syncwarp();   // WAR: every lane has read sk/sq before the next token's stores overwrite them
     }
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
@@ -1274,12 +1266,6 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : 4) gdn_step_w64_p
     const size_t row_stride = (size_t) h_v * S;
 
     float s[RPG];
-    if constexpr (RO_STATE) {
-        const StateT* base_ro = state_ + ((size_t) (rg * RPG) * h_v + head) * S + col;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base_ro[r * row_stride]);
-    }
-
     pdl_wait();
     StateT* STRATA_PDL_RESTRICT state = state_;
     const float* STRATA_PDL_RESTRICT hbuf = hbuf_;
@@ -1290,10 +1276,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : 4) gdn_step_w64_p
 
     const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
     StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-    if constexpr (!RO_STATE) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
-    }
+    for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
 
     auto stage_chunk = [&](int buf, int t0) {
         constexpr int STEP = WARPS * 32;

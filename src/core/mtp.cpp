@@ -57,6 +57,7 @@
 #include <unordered_map>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -116,6 +117,9 @@ bool mtp_chain_graph_on() {
 // or idle()/kv_state()/experts_lend(). Set =0 for immediate sync A/B comparison.
 bool mtp_zero_sync_on() {
     static const bool on = [] {
+        // SLENDER_HC_V2 (or its STRATA_ alias) on, read exactly as fused_gr.cu's hc_v2::env_on(): the drafter's hc_v2
+        // kernels may still be in flight when verify starts and both streams share one global grid barrier (#879) - sync.
+        if (slender::env_truthy(slender::env_get("HC_V2"))) return false;
         const char* v = std::getenv("STRATA_MTP_ZERO_SYNC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
